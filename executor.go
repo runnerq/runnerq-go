@@ -156,6 +156,7 @@ type ActivityBuilder struct {
 	metadata       map[string]string
 	asRoot         bool
 	step           string
+	tx             storage.Tx
 }
 
 // Payload sets the JSON payload; required.
@@ -217,6 +218,22 @@ func (b *ActivityBuilder) IdempotencyKeyOption(key string, behavior OnDuplicate)
 // context); incompatible with AsRoot and IdempotencyKeyOption.
 func (b *ActivityBuilder) Step(name string) *ActivityBuilder {
 	b.step = name
+	return b
+}
+
+// InTx makes the enqueue part of a database transaction the caller owns, so
+// application writes and the activity they start commit together or not at
+// all (a transactional outbox). Wrap the transaction with the backend's
+// helper, such as postgres.Tx(pgxTx). Workers can claim the activity only
+// once the transaction commits; a rollback leaves no activity behind.
+//
+// runnerq never commits, rolls back or retries tx. If Execute fails, roll tx
+// back: Postgres aborts a transaction after any failed statement. Every
+// option works with InTx, idempotency keys and Step included. Inside a
+// handler the spawn is still fenced on the handler's claim. The backend must
+// implement storage.TxStorage and tx must be on its database.
+func (b *ActivityBuilder) InTx(tx storage.Tx) *ActivityBuilder {
+	b.tx = tx
 	return b
 }
 
@@ -304,7 +321,7 @@ func (b *ActivityBuilder) Execute(ctx context.Context) (*ActivityFuture, error) 
 		}
 	}
 
-	return b.exec.executeActivity(ctx, b.activityType, b.payload, option, b.asRoot, b.step)
+	return b.exec.executeActivity(ctx, b.activityType, b.payload, option, b.asRoot, b.step, b.tx)
 }
 
 // ActivityExecutor spawns activities. An ActivityContext's spawns children of
@@ -412,7 +429,7 @@ func (w *ActivityExecutor) ActivityNamed(activityType string) *ActivityBuilder {
 	}
 }
 
-func (w *ActivityExecutor) executeActivity(ctx context.Context, activityType string, payload json.RawMessage, option *ActivityOption, asRoot bool, step string) (*ActivityFuture, error) {
+func (w *ActivityExecutor) executeActivity(ctx context.Context, activityType string, payload json.RawMessage, option *ActivityOption, asRoot bool, step string, tx storage.Tx) (*ActivityFuture, error) {
 	if w.lineage == nil && !asRoot {
 		if scoped := w.handlerScope(ctx); scoped != nil {
 			// Lineage only: the spawn keeps this executor's unfenced insert, so
@@ -420,7 +437,7 @@ func (w *ActivityExecutor) executeActivity(ctx context.Context, activityType str
 			// the insert on the handler's claim.
 			child := *w
 			child.lineage = scoped.lineage
-			return child.executeActivity(ctx, activityType, payload, option, false, step)
+			return child.executeActivity(ctx, activityType, payload, option, false, step, tx)
 		}
 	}
 	a := newActivity(activityType, payload, option)
@@ -459,6 +476,23 @@ func (w *ActivityExecutor) executeActivity(ctx context.Context, activityType str
 		return w.tel.activityAttrs(a)
 	})
 	a.Metadata = setTraceparent(ctx, tracer, a.Metadata)
+
+	if tx != nil {
+		// Nothing here is announced or linked: the caller may still roll back,
+		// and announcements and spawn-link events are written outside tx.
+		existing, err := enqueueInTx(ctx, w.queue, tx, a)
+		if err != nil {
+			err = WorkerErrorFromStorage(err)
+			end(OutcomeError, err)
+			return nil, err
+		}
+		if existing != nil {
+			end(OutcomeExisting, nil, TraceAttribute{AttrActivityID, existing.ExistingID.String()})
+			return &ActivityFuture{queue: w.queue, activityID: existing.ExistingID}, nil
+		}
+		end(OutcomeEnqueued, nil)
+		return &ActivityFuture{queue: w.queue, activityID: activityID}, nil
+	}
 
 	if a.IdempotencyKey != nil {
 		existing, err := w.queue.EnqueueIdempotent(ctx, a)

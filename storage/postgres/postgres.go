@@ -1268,26 +1268,44 @@ func (b *PostgresBackend) SignalActivity(ctx context.Context, activityID uuid.UU
 }
 
 func (b *PostgresBackend) signalActivity(ctx context.Context, activityID uuid.UUID, signalID uuid.UUID, name string, payload json.RawMessage, serialization string) error {
-	now := time.Now().UTC()
-
 	tx, err := b.pool.Begin(ctx)
 	if err != nil {
 		return databaseError(err, fmt.Sprintf("Failed to begin transaction: %v", err))
 	}
 	defer tx.Rollback(ctx)
 
+	woke, err := b.signalActivityTx(ctx, tx, activityID, signalID, name, payload, serialization)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return databaseError(err, fmt.Sprintf("Failed to commit signal: %v", err))
+	}
+
+	b.signalResult(signalID)
+	if woke {
+		b.signalWork()
+	}
+	return nil
+}
+
+// signalActivityTx stores the signal and wakes a parked target inside tx
+// without ending it, reporting whether the target was woken.
+func (b *PostgresBackend) signalActivityTx(ctx context.Context, tx pgx.Tx, activityID uuid.UUID, signalID uuid.UUID, name string, payload json.RawMessage, serialization string) (bool, error) {
+	now := time.Now().UTC()
+
 	// A signal for a missing activity would never be retention-collected, so
 	// reject it. The lookup is also storeResultTx's owner lock: a target
 	// mid-park holds FOR UPDATE, so this waits and the wake below sees the park.
 	var found int
-	err = tx.QueryRow(ctx, `
+	err := tx.QueryRow(ctx, `
 		SELECT 1 FROM runnerq_activities WHERE id = $1 AND queue_name = $2 FOR NO KEY UPDATE`,
 		activityID, b.queueName).Scan(&found)
 	if err == pgx.ErrNoRows {
-		return storage.NewNotFoundError(fmt.Sprintf("Activity %s not found for signal delivery", activityID))
+		return false, storage.NewNotFoundError(fmt.Sprintf("Activity %s not found for signal delivery", activityID))
 	}
 	if err != nil {
-		return databaseError(err, fmt.Sprintf("Failed to look up signal target: %v", err))
+		return false, databaseError(err, fmt.Sprintf("Failed to look up signal target: %v", err))
 	}
 
 	signalStep := ""
@@ -1296,7 +1314,7 @@ func (b *PostgresBackend) signalActivity(ctx context.Context, activityID uuid.UU
 	}
 	res := &storage.ActivityResult{Data: payload, State: storage.ResultOk, Serialization: serialization}
 	if err := b.storeResultTx(ctx, tx, signalID, activityID, res, now, signalStep); err != nil {
-		return err
+		return false, err
 	}
 
 	// Only 'waiting' is woken: running handlers see the stored signal when
@@ -1307,7 +1325,7 @@ func (b *PostgresBackend) signalActivity(ctx context.Context, activityID uuid.UU
 		WHERE id = $1 AND queue_name = $2 AND status = 'waiting'`,
 		activityID, b.queueName)
 	if err != nil {
-		return databaseError(err, fmt.Sprintf("Failed to wake signaled activity: %v", err))
+		return false, databaseError(err, fmt.Sprintf("Failed to wake signaled activity: %v", err))
 	}
 	woke := tag.RowsAffected() > 0
 
@@ -1317,18 +1335,9 @@ func (b *PostgresBackend) signalActivity(ctx context.Context, activityID uuid.UU
 	}
 	if err := b.recordEvent(ctx, tx, activityID, storage.EventSignaled, nil,
 		toDetail(signalDetail)); err != nil {
-		return err
+		return false, err
 	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return databaseError(err, fmt.Sprintf("Failed to commit signal: %v", err))
-	}
-
-	b.signalResult(signalID)
-	if woke {
-		b.signalWork()
-	}
-	return nil
+	return woke, nil
 }
 
 // WakeWaiting closes the park race: a result committed between a handler's
@@ -1350,9 +1359,15 @@ func (b *PostgresBackend) WakeWaiting(ctx context.Context, activityID uuid.UUID)
 }
 
 func (b *PostgresBackend) LookupIdempotencyActivityID(ctx context.Context, idempotencyKey string) (uuid.UUID, error) {
+	return b.lookupIdempotencyActivityID(ctx, b.pool, idempotencyKey)
+}
+
+func (b *PostgresBackend) lookupIdempotencyActivityID(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, idempotencyKey string) (uuid.UUID, error) {
 	if legacy, activityType, encoded := storage.LegacyBusinessIdempotencyKey(idempotencyKey); encoded {
 		var id uuid.UUID
-		err := b.pool.QueryRow(ctx, `SELECT i.activity_id FROM runnerq_idempotency i
+		err := q.QueryRow(ctx, `SELECT i.activity_id FROM runnerq_idempotency i
    JOIN runnerq_activities a ON a.id=i.activity_id AND a.queue_name=i.queue_name
    WHERE i.queue_name=$1 AND i.idempotency_key IN ($2,$3) AND a.activity_type=$4
    ORDER BY (i.idempotency_key=$2) DESC LIMIT 1`, b.queueName, idempotencyKey, legacy, activityType).Scan(&id)
@@ -1366,7 +1381,7 @@ func (b *PostgresBackend) LookupIdempotencyActivityID(ctx context.Context, idemp
 	}
 
 	var id uuid.UUID
-	err := b.pool.QueryRow(ctx, `
+	err := q.QueryRow(ctx, `
 		SELECT activity_id FROM runnerq_idempotency
 		WHERE queue_name = $1 AND idempotency_key = $2`,
 		b.queueName, idempotencyKey).Scan(&id)
@@ -1645,14 +1660,41 @@ func (b *PostgresBackend) tryEnqueueIdempotent(ctx context.Context, a *storage.Q
 	}
 	defer tx.Rollback(ctx)
 
+	out, err := b.enqueueIdempotentTx(ctx, tx, a, key, behavior, fence)
+	if err != nil || !out.done {
+		return nil, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, false, databaseError(err, fmt.Sprintf("Failed to commit idempotent enqueue: %v", err))
+	}
+	if out.enqueued != nil {
+		b.signalEnqueued(out.enqueued)
+	}
+	return out.existing, true, nil
+}
+
+// idempotentEnqueue is one attempt's outcome inside a transaction. done=false
+// means the key row vanished mid-attempt; retry. enqueued is the activity as
+// inserted (its key resolved), nil when an existing owner was kept.
+type idempotentEnqueue struct {
+	existing *storage.IdempotencyResult
+	enqueued *storage.QueuedActivity
+	done     bool
+}
+
+// enqueueIdempotentTx claims the key and enqueues inside tx without ending
+// it: the caller commits, or rolls back on an error. Every statement either
+// succeeds or is a real failure (the key claim is ON CONFLICT DO NOTHING), so
+// it is safe inside a transaction the application owns.
+func (b *PostgresBackend) enqueueIdempotentTx(ctx context.Context, tx pgx.Tx, a *storage.QueuedActivity, key string, behavior storage.IdempotencyBehavior, fence *spawnFence) (idempotentEnqueue, error) {
 	// Lock order: the spawner's own row, then the idempotency key row.
 	if err := b.verifySpawnFenceTx(ctx, tx, fence); err != nil {
-		return nil, false, err
+		return idempotentEnqueue{}, err
 	}
 
 	resolvedKey, err := b.resolveBusinessKeyTx(ctx, tx, key, a.ActivityType)
 	if err != nil {
-		return nil, false, err
+		return idempotentEnqueue{}, err
 	}
 	key = resolvedKey
 	copied := *a
@@ -1660,12 +1702,15 @@ func (b *PostgresBackend) tryEnqueueIdempotent(ctx context.Context, a *storage.Q
 	copiedKey.Key = key
 	copied.IdempotencyKey = &copiedKey
 	a = &copied
-	enqueueTx := func() error {
+	enqueue := func() (idempotentEnqueue, error) {
 		stmts, err := b.enqueueStmts(a)
 		if err != nil {
-			return err
+			return idempotentEnqueue{}, err
 		}
-		return execAll(ctx, tx, stmts...)
+		if err := execAll(ctx, tx, stmts...); err != nil {
+			return idempotentEnqueue{}, err
+		}
+		return idempotentEnqueue{enqueued: a, done: true}, nil
 	}
 
 	tag, err := tx.Exec(ctx, `
@@ -1674,18 +1719,11 @@ func (b *PostgresBackend) tryEnqueueIdempotent(ctx context.Context, a *storage.Q
 		ON CONFLICT (queue_name, idempotency_key) DO NOTHING`,
 		b.queueName, key, a.ID)
 	if err != nil {
-		return nil, false, databaseError(err, fmt.Sprintf("Failed to claim idempotency key: %v", err))
+		return idempotentEnqueue{}, databaseError(err, fmt.Sprintf("Failed to claim idempotency key: %v", err))
 	}
 
 	if tag.RowsAffected() > 0 {
-		if err := enqueueTx(); err != nil {
-			return nil, false, err
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return nil, false, databaseError(err, fmt.Sprintf("Failed to commit idempotent enqueue: %v", err))
-		}
-		b.signalEnqueued(a)
-		return nil, true, nil
+		return enqueue()
 	}
 
 	// Lock the key row so behavior resolution can't race a concurrent claimer.
@@ -1702,27 +1740,20 @@ func (b *PostgresBackend) tryEnqueueIdempotent(ctx context.Context, a *storage.Q
 		b.queueName, key).Scan(&existingID, &status, &existingParentID)
 	if err != nil {
 		if err == pgx.ErrNoRows {
-			return nil, false, nil
+			return idempotentEnqueue{}, nil
 		}
-		return nil, false, databaseError(err, fmt.Sprintf("Failed to get existing key: %v", err))
+		return idempotentEnqueue{}, databaseError(err, fmt.Sprintf("Failed to get existing key: %v", err))
 	}
 
-	reclaim := func() (*storage.IdempotencyResult, bool, error) {
+	reclaim := func() (idempotentEnqueue, error) {
 		if _, err := tx.Exec(ctx, `
 			UPDATE runnerq_idempotency
 			SET activity_id = $1, updated_at = NOW()
 			WHERE queue_name = $2 AND idempotency_key = $3`,
 			a.ID, b.queueName, key); err != nil {
-			return nil, false, databaseError(err, fmt.Sprintf("Failed to update key: %v", err))
+			return idempotentEnqueue{}, databaseError(err, fmt.Sprintf("Failed to update key: %v", err))
 		}
-		if err := enqueueTx(); err != nil {
-			return nil, false, err
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return nil, false, databaseError(err, fmt.Sprintf("Failed to commit idempotent enqueue: %v", err))
-		}
-		b.signalEnqueued(a)
-		return nil, true, nil
+		return enqueue()
 	}
 
 	// Orphan repair: older versions claimed the key and enqueued in separate
@@ -1737,13 +1768,10 @@ func (b *PostgresBackend) tryEnqueueIdempotent(ctx context.Context, a *storage.Q
 	case storage.BehaviorReturnExisting:
 		if a.ParentActivityID != nil {
 			if err := execAll(ctx, tx, b.linkStmt(*a.ParentActivityID, existingID)); err != nil {
-				return nil, false, err
+				return idempotentEnqueue{}, err
 			}
 		}
-		if err := tx.Commit(ctx); err != nil {
-			return nil, false, databaseError(err, "failed to commit reused dependency")
-		}
-		return &storage.IdempotencyResult{ExistingID: existingID, ExistingParentID: existingParentID}, true, nil
+		return idempotentEnqueue{existing: &storage.IdempotencyResult{ExistingID: existingID, ExistingParentID: existingParentID}, done: true}, nil
 
 	case storage.BehaviorAllowReuse:
 		return reclaim()
@@ -1752,10 +1780,10 @@ func (b *PostgresBackend) tryEnqueueIdempotent(ctx context.Context, a *storage.Q
 		if *status == "dead_letter" || *status == "failed" || *status == "cancelled" {
 			return reclaim()
 		}
-		return nil, false, storage.NewIdempotencyConflictError(fmt.Sprintf("Idempotency key '%s' exists with status '%s'", key, *status))
+		return idempotentEnqueue{}, storage.NewIdempotencyConflictError(fmt.Sprintf("Idempotency key '%s' exists with status '%s'", key, *status))
 
 	case storage.BehaviorNoReuse:
-		return nil, false, storage.NewDuplicateActivityError(fmt.Sprintf("Activity with idempotency key '%s' already exists: %s", key, existingID))
+		return idempotentEnqueue{}, storage.NewDuplicateActivityError(fmt.Sprintf("Activity with idempotency key '%s' already exists: %s", key, existingID))
 
 	default:
 		return reclaim()
