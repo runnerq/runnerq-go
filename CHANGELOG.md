@@ -35,6 +35,12 @@ Everything on `main` since v0.5.1. Breaking for v0.5.1 users: read
 
 ### Added
 
+- Shared transactions: `.InTx(postgres.Tx(tx))` enqueues inside a
+  transaction the caller owns (a transactional outbox), `SignalTx` and
+  `SignalByKeyTx` signal inside one, and `runnerq.RunTx` runs a step whose
+  database writes commit in one transaction with its checkpoint, exactly
+  once. Backends opt in through `storage.TxStorage` and
+  `storage.TxStepStorage`; the Postgres backend implements both.
 - Durable steps: `runnerq.RunStep(ctx, name, fn)` checkpoints a typed result,
   so a retried workflow skips steps that already succeeded.
 - Typed spawns: `runnerq.Activity[T](exec)` spawns the activity served by

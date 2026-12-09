@@ -54,7 +54,9 @@ On replay, a step whose result is stored returns it **without re-running
 The one edge: a crash *between* `fn` returning and the checkpoint committing
 re-runs `fn`. Make `fn` as idempotent as the downstream allows (pass a
 provider idempotency key to your payment API, etc.). See
-[example 04](../examples/04-checkpoint-side-effects/).
+[example 04](../examples/04-checkpoint-side-effects/). When the side effect is
+a write to your own database, [`runnerq.RunTx`](#a-step-that-is-a-transaction-runnerqruntx)
+removes the edge.
 
 ## `.Step(name)` — memoize a child activity spawn
 
@@ -106,6 +108,101 @@ per attempt). Per name, the last delivered payload wins. `timeout` of 0 waits
 forever; a timeout surfaces as a non-retryable error (`IsSignalTimeout`). The
 handle to signal is `future.ActivityID()`. See
 [example 06](../examples/06-human-approval/).
+
+## Sharing your database transaction
+
+Your application and RunnerQ often share one Postgres database. Three
+primitives let RunnerQ's writes join a transaction instead of committing on
+their own, so your rows and the work they cause are never half done.
+
+### Enqueue in your transaction: `.InTx(tx)`
+
+The transactional outbox: the order row and the activity that ships it
+commit together, or neither does.
+
+```go
+tx, err := pool.Begin(ctx)
+if err != nil { return err }
+defer tx.Rollback(ctx)
+
+if _, err := tx.Exec(ctx, `INSERT INTO orders (id, total) VALUES ($1, $2)`, id, total); err != nil {
+    return err
+}
+if _, err := runnerq.Activity[ShipOrder](client).
+    Payload(payload).
+    IdempotencyKeyOption(id, runnerq.ReturnExisting).
+    InTx(postgres.Tx(tx)).
+    Execute(ctx); err != nil {
+    return err
+}
+return tx.Commit(ctx)   // the order and its activity become visible together
+```
+
+- Workers can claim the activity only after the commit. A rollback leaves no
+  activity and releases any idempotency key it claimed.
+- Every builder option works, idempotency keys and `.Step(name)` included.
+  Inside a handler the spawn is still fenced on the handler's claim.
+- RunnerQ never commits, rolls back or retries your transaction. If
+  `Execute` fails, roll back: Postgres aborts a transaction after any failed
+  statement.
+- The returned future works once you have committed.
+
+### Signal in your transaction: `SignalTx`, `SignalByKeyTx`
+
+```go
+tx, _ := pool.Begin(ctx)
+defer tx.Rollback(ctx)
+tx.Exec(ctx, `UPDATE invoices SET status = 'approved' WHERE id = $1`, invoiceID)
+client.SignalByKeyTx(ctx, postgres.Tx(tx), "settle-invoice", invoiceID, "approved", payload)
+tx.Commit(ctx)   // the waiting workflow wakes only if the approval committed
+```
+
+The key lookup runs in the transaction too, so you can enqueue an activity
+and signal it in one transaction. `runnerq.SignalActivityTx` and
+`runnerq.SignalActivityByKeyTx` do the same with only a backend.
+
+### A step that is a transaction: `runnerq.RunTx`
+
+`RunStep` has one edge: a crash after `fn` but before its checkpoint commits
+runs `fn` again. For database work `RunTx` closes it. `fn` runs inside a
+transaction on the backend's database, and the step's checkpoint is written
+in that same transaction, so `fn`'s writes happen exactly once:
+
+```go
+reserved, err := runnerq.RunTx(ctx, "reserve-stock", func(c context.Context, tx storage.Tx) (Reservation, error) {
+    return inventory.Reserve(c, postgres.PgxTx(tx), orderID)
+})
+```
+
+| `fn` returns | Its writes | Stored? | On replay |
+|---|---|---|---|
+| success | committed with the checkpoint | yes | returns the stored result |
+| `NonRetryError` | rolled back | yes | returns the same error; `fn` never re-runs |
+| retryable error | rolled back | no | `fn` runs again next attempt |
+
+- Before committing, the step checks inside its transaction that this
+  execution still holds the activity's claim. An execution that lost its
+  lease rolls back instead of committing next to its replacement.
+- A serialization failure or deadlock re-runs `fn` in a fresh transaction a
+  few times before the handler's own retry policy takes over. `fn` must
+  therefore touch only the database through `tx`: no HTTP calls or other
+  effects a rollback can't undo. Use `RunStep` for those.
+- `runnerq.WithIsolation(storage.TxSerializable)` raises the isolation
+  level (default read committed).
+- The tables must live in the backend's database. Step names share `Run`'s
+  namespace. On Go 1.27+, `ctx.RunTx(name, fn)` is the method form.
+
+See [example 14](../examples/14-shared-transactions/) for all three in one
+order flow.
+
+### Wake-ups
+
+RunnerQ normally sends its `LISTEN/NOTIFY` wake-ups after its own commit,
+outside any transaction. It never sees your commit, so these primitives queue
+the notification inside your transaction instead. Postgres delivers it only
+on commit, so workers and waiters react at once rather than on their
+2-second fallback poll. It costs one `NOTIFY` per transaction, which makes
+that commit take Postgres's notification lock.
 
 ## Awaiting children: parents park, they don't block
 
@@ -188,6 +285,9 @@ Rules of thumb:
 | Primitive | What it does | On replay |
 |---|---|---|
 | `ctx.Run(name, fn)` | checkpoint local work | stored success/permanent-failure returned without re-running `fn` |
+| `runnerq.RunTx(ctx, name, fn)` | database writes and their checkpoint in one transaction | writes happened exactly once; stored result returned |
+| `.InTx(tx)` spawn | enqueue inside your transaction | the activity exists only if your transaction committed |
+| `client.SignalTx` / `SignalByKeyTx` | signal inside your transaction | delivered only if your transaction committed |
 | `.Step(name)` spawn | memoize a child spawn | same child reattached; memoized result instant |
 | `ctx.Sleep(name, d)` | durable timer | waits only the remainder; long sleeps park (worker freed, no retry) |
 | `ctx.WaitForSignal(name, t)` | pause for an event | buffered delivery resolves instantly; deadline persists |

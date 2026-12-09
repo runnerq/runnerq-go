@@ -168,6 +168,26 @@ receipt, err := runnerq.RunStep(ctx, "charge-card", func(c context.Context) (Rec
 </details>
 
 <details>
+<summary><strong>Your database transaction, shared</strong></summary>
+
+Enqueue work, send a signal or run a step inside a transaction you already
+hold, so your rows and the work they cause commit together or not at all.
+
+```go
+tx, _ := pool.Begin(ctx)
+tx.Exec(ctx, `INSERT INTO orders (id) VALUES ($1)`, id)
+runnerq.Activity[ShipOrder](client).Payload(p).InTx(postgres.Tx(tx)).Execute(ctx)
+tx.Commit(ctx)   // the order and its activity, or neither
+
+// in a handler: the writes and the step's checkpoint commit together, exactly once
+runnerq.RunTx(ctx, "reserve", func(c context.Context, tx storage.Tx) (int, error) {
+    return reserveStock(c, postgres.PgxTx(tx), id)
+})
+```
+
+</details>
+
+<details>
 <summary><strong>Orchestration that fast-forwards on retry</strong></summary>
 
 Spawn child activities with `.Step(name)`. A retried parent reattaches to the
@@ -325,6 +345,7 @@ own README. `docker compose up -d` once, then `go run .` in any of them.
 | 11 | [retention](examples/11-retention/) | TTL cleanup of completed workflows |
 | 12 | [workload-isolation](examples/12-workload-isolation/) | many worker fleets sharing one queue |
 | 13 | [cron-schedules](examples/13-cron-schedules/) | a cron schedule fired once per tick across engines |
+| 14 | [shared-transactions](examples/14-shared-transactions/) | your rows and RunnerQ's work in one transaction: outbox enqueue, signal, exactly-once step |
 
 ## How it compares
 
@@ -352,7 +373,7 @@ Full reference in [`docs/`](docs/):
 
 - [Getting Started](docs/getting-started.md)
 - [Workflows & Activities](docs/workflows.md)
-- [Durable Execution](docs/durable-execution.md) — `Step`, `Run`, `Sleep`, signals, versioning
+- [Durable Execution](docs/durable-execution.md) — `Step`, `Run`, `Sleep`, signals, your own transactions, versioning
 - [Retries & Dead Letter](docs/retries-and-dead-letter.md)
 - [Schedules](docs/schedules.md) — cron schedules, time zones, catch-up
 - [Limits](docs/limits.md) — concurrency and rate limits per activity type

@@ -97,6 +97,16 @@ stored, across processes; the engine renews a running claim at once on a hint
 for that activity, so a cancel stops the handler without waiting for the next
 heartbeat.
 
+`storage.TxStorage` (optional) lets enqueues and signals join a transaction
+the caller owns, wrapped in a `storage.Tx` by the backend's own helper
+(`postgres.Tx`). Its methods write through the transaction and never end it,
+and must wake workers only once it commits. `storage.TxStepStorage`
+(`RunStepTx`) runs a step's function in a transaction on the backend's
+database and commits it with the step's checkpoint after checking the claim
+inside that transaction. Without them, `.InTx`, the `SignalTx` family and
+`runnerq.RunTx` return a configuration error. See
+[Durable Execution](durable-execution.md#sharing-your-database-transaction).
+
 `storage.QueryStorage` is optional too: a general query layer over a
 canonical model of activities and events, for dashboards and tooling (the
 `conductor` agent serves it too). Activity filters (`and`/`or`/`not` over fields such
