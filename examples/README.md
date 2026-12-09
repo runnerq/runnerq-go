@@ -41,5 +41,6 @@ Patterns & operations:
 | 11 | [retention](11-retention/) | TTL cleanup of completed workflow trees |
 | 12 | [workload-isolation](12-workload-isolation/) | Many worker fleets on one queue, each handling its own types |
 | 13 | [cron-schedules](13-cron-schedules/) | A cron schedule fired once per tick across every engine |
+| 14 | [shared-transactions](14-shared-transactions/) | `.InTx`, `SignalByKeyTx`, `RunTx` — your rows and RunnerQ's work commit together |
 
 If you only run one, run **02** — it's the demo that shows what "durable" means.

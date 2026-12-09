@@ -345,6 +345,7 @@ own README. `docker compose up -d` once, then `go run .` in any of them.
 | 11 | [retention](examples/11-retention/) | TTL cleanup of completed workflows |
 | 12 | [workload-isolation](examples/12-workload-isolation/) | many worker fleets sharing one queue |
 | 13 | [cron-schedules](examples/13-cron-schedules/) | a cron schedule fired once per tick across engines |
+| 14 | [shared-transactions](examples/14-shared-transactions/) | your rows and RunnerQ's work in one transaction: outbox enqueue, signal, exactly-once step |
 
 ## How it compares
 

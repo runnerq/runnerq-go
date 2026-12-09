@@ -192,6 +192,9 @@ reserved, err := runnerq.RunTx(ctx, "reserve-stock", func(c context.Context, tx 
 - The tables must live in the backend's database. Step names share `Run`'s
   namespace. On Go 1.27+, `ctx.RunTx(name, fn)` is the method form.
 
+See [example 14](../examples/14-shared-transactions/) for all three in one
+order flow.
+
 ### Wake-ups
 
 RunnerQ normally sends its `LISTEN/NOTIFY` wake-ups after its own commit,
